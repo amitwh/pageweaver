@@ -1,16 +1,20 @@
 /**
- * Local embeddings — dependency-free, deterministic feature hashing.
+ * Local embeddings — dependency-free, deterministic feature hashing plus a
+ * neural embedding engine wrapper over an injected local embedder.
  *
  * Provides a zero-install dense-vector embedding path for DocQA / semantic
- * search when `@xenova/transformers` is unavailable (or undesired): text is
- * tokenised, expanded into word n-grams, hashed into a fixed-width vector
- * with FNV-1a, weighted with sublinear TF, signed to dampen collisions and
- * L2-normalised. No model download, no network, no native deps.
+ * search: text is tokenised, expanded into word n-grams, hashed into a
+ * fixed-width vector with FNV-1a, weighted with sublinear TF, signed to
+ * dampen collisions and L2-normalised. No model download, no network, no
+ * native deps.
  *
  * This is lexical feature hashing, not a learned semantic model: two texts
  * score high only when they share tokens/n-grams (or collide into the same
  * bucket). It is intentionally the graceful fallback tier below the neural
- * engine and alongside TF-IDF.
+ * engine and alongside TF-IDF. `createNeuralEmbeddingEngine` wraps an
+ * injected async embedder (such as the app's Local GGUF worker) with caching
+ * and cosine ranking, falling back to local-hash embeddings at the
+ * SemanticEngine layer.
  *
  * Pure CommonJS + pure functions (except thin engine wrappers). Deterministic
  * across runs/platforms; safe for long inputs (capped).
@@ -565,6 +569,149 @@ async function hybridRank(
 }
 
 /**
+ * Create a neural embedding engine backed by an injected async embedder
+ * (for example the built-in Local GGUF worker). Text vectors are cached per
+ * text for the lifetime of the engine so repeated ranks against the same
+ * corpus avoid recomputation. The embedder must be a function
+ * `(texts: string[]) => Promise<number[][]>` returning one vector per text.
+ *
+ * @param {object} options
+ * @param {Function} options.embed async batch embedder (required)
+ * @param {string} [options.modelName='local-gguf']
+ * @param {number} [options.maxChunkChars=2000]
+ * @param {number} [options.cacheSize=500]
+ * @param {number} [options.batchSize=32]
+ * @returns {object} engine with name `neural:<modelName>`
+ */
+function createNeuralEmbeddingEngine({
+  embed,
+  modelName = 'local-gguf',
+  maxChunkChars = DEFAULT_MAX_CHUNK_CHARS,
+  cacheSize = 500,
+  batchSize = 32,
+} = {}) {
+  if (typeof embed !== 'function') {
+    throw new TypeError('createNeuralEmbeddingEngine requires an embed function');
+  }
+
+  const maxChunk = clampMaxChunkChars(maxChunkChars);
+  const rawCacheSize = Number(cacheSize);
+  const resolvedCacheSize = Number.isFinite(rawCacheSize)
+    ? Math.max(0, Math.floor(rawCacheSize))
+    : 500;
+  const rawBatchSize = Number(batchSize);
+  const resolvedBatchSize =
+    Number.isFinite(rawBatchSize) && rawBatchSize >= 1 ? Math.floor(rawBatchSize) : 32;
+  const trimmedName = typeof modelName === 'string' ? modelName.trim() : '';
+  const resolvedModelName = trimmedName || 'local-gguf';
+  const cache = new Map();
+
+  /**
+   * Embed texts through the cache, batching only the uncached misses while
+   * preserving the original index order.
+   *
+   * @param {string[]} texts
+   * @returns {Promise<Array<ArrayLike<number>>>} vectors indexed by input
+   */
+  async function encodeTexts(texts) {
+    const vectors = new Array(texts.length);
+    const missing = [];
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      if (cache.has(text)) {
+        vectors[i] = cache.get(text);
+      } else {
+        missing.push({ index: i, text });
+      }
+    }
+
+    for (let start = 0; start < missing.length; start += resolvedBatchSize) {
+      const batchEntries = missing.slice(start, start + resolvedBatchSize);
+      const batchTexts = batchEntries.map((entry) => entry.text);
+      const rawVectors = await embed(batchTexts);
+      if (!Array.isArray(rawVectors) || rawVectors.length !== batchTexts.length) {
+        throw new Error('Embedding backend returned an unexpected vector count.');
+      }
+      for (let i = 0; i < rawVectors.length; i++) {
+        const vec = rawVectors[i];
+        const isVectorLike = Array.isArray(vec) || ArrayBuffer.isView(vec);
+        if (!isVectorLike || typeof vec.length !== 'number' || vec.length === 0) {
+          throw new Error('Embedding backend returned an invalid vector.');
+        }
+        const normalized = Float32Array.from(vec);
+        const entry = batchEntries[i];
+        vectors[entry.index] = normalized;
+        if (resolvedCacheSize > 0) {
+          if (cache.size >= resolvedCacheSize) {
+            const oldest = cache.keys().next().value;
+            if (oldest !== undefined) cache.delete(oldest);
+          }
+          cache.set(entry.text, normalized);
+        }
+      }
+    }
+
+    return vectors;
+  }
+
+  async function rank(question, chunks) {
+    if (!Array.isArray(chunks) || chunks.length === 0) return [];
+    if (typeof question !== 'string' || question.trim().length === 0) return [];
+
+    const prepared = [];
+    for (const chunk of chunks) {
+      if (!chunk || typeof chunk !== 'object') continue;
+      const content = chunkContent(chunk);
+      if (!content) continue;
+      const wasTruncated = content.length > maxChunk;
+      const sliced = wasTruncated ? content.slice(0, maxChunk) : content;
+      prepared.push({ chunk, sliced, wasTruncated });
+    }
+    if (prepared.length === 0) return [];
+
+    const queryTokens = tokenizeForEmbedding(question, { removeStopwords: true });
+    const vectors = await encodeTexts([question.trim(), ...prepared.map((p) => p.sliced)]);
+    const queryVec = vectors[0];
+    const hits = [];
+
+    for (let i = 0; i < prepared.length; i++) {
+      const { chunk, sliced, wasTruncated } = prepared[i];
+      const score = cosineSimilarity(queryVec, vectors[i + 1]);
+      if (!(score > SCORE_EPSILON)) continue;
+
+      const hit = {
+        filePath: chunkPath(chunk),
+        snippet: buildSnippet(sliced, queryTokens, wasTruncated),
+        score,
+        mtimeMs: chunk.mtimeMs ?? 0,
+        offset: chunk.offset ?? 0,
+      };
+      const matchedTerms = matchedQueryTokens(queryTokens, sliced);
+      if (matchedTerms.length > 0) hit.matchedTerms = matchedTerms;
+      hits.push(hit);
+    }
+
+    hits.sort(
+      (a, b) =>
+        b.score - a.score ||
+        (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0) ||
+        a.offset - b.offset
+    );
+    return hits;
+  }
+
+  return {
+    name: `neural:${resolvedModelName}`,
+    isNeural: true,
+    isLocalEmbedding: true,
+    rank,
+    clearCache() {
+      cache.clear();
+    },
+  };
+}
+
+/**
  * Create a hybrid engine (lexical WorkspaceSearch + local embeddings).
  *
  * @param {object} [options] see hybridRank
@@ -597,6 +744,7 @@ module.exports = {
   embedTexts,
   cosineSimilarity,
   createLocalEmbeddingEngine,
+  createNeuralEmbeddingEngine,
   hybridRank,
   createHybridEmbeddingEngine,
 };

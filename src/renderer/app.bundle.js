@@ -276488,9 +276488,20 @@ ${text7}`
         gpuLayers: "auto",
         contextSize: 4096,
         maxTokens: 1024,
-        temperature: 0.7
+        temperature: 0.7,
+        autoUnloadMinutes: 15
       });
       var GPU_MODES = Object.freeze(["auto", "metal", "cuda", "vulkan", "cpu"]);
+      var AUTO_UNLOAD_MIN = 0;
+      var AUTO_UNLOAD_MAX = 1440;
+      var AUTO_UNLOAD_OPTIONS = Object.freeze([
+        { value: 0, label: "Off" },
+        { value: 5, label: "After 5 minutes" },
+        { value: 10, label: "After 10 minutes" },
+        { value: 15, label: "After 15 minutes" },
+        { value: 30, label: "After 30 minutes" },
+        { value: 60, label: "After 60 minutes" }
+      ]);
       var GPU_MODE_LABELS = Object.freeze({
         auto: "Auto",
         metal: "Metal",
@@ -276520,7 +276531,8 @@ ${text7}`
         session: 0,
         busy: false,
         detecting: false,
-        used: false
+        used: false,
+        metricsTimer: null
       };
       function getModalManager() {
         if (typeof window !== "undefined" && window.ModalManager) return window.ModalManager;
@@ -276683,7 +276695,12 @@ ${text7}`
             <label for="local-models-temperature">Temperature</label>
             <input type="number" id="local-models-temperature" data-role="temperature" min="0" max="2" step="0.1" />
           </div>
+          <div class="form-row local-models-field-row">
+            <label for="local-models-auto-unload">Auto-unload when idle</label>
+            <select id="local-models-auto-unload" data-role="auto-unload"></select>
+          </div>
           <p class="local-models-loaded" data-role="loaded-status">No model loaded.</p>
+          <p class="local-models-memory" data-role="memory">Worker process: not running</p>
           <div class="local-models-actions">
             <button type="button" class="btn btn-secondary" data-role="save-config">Save settings</button>
             <button type="button" class="btn btn-primary" data-role="load">Load model</button>
@@ -276723,7 +276740,9 @@ ${text7}`
           contextSize: modalEl.querySelector('[data-role="context-size"]'),
           maxTokens: modalEl.querySelector('[data-role="max-tokens"]'),
           temperature: modalEl.querySelector('[data-role="temperature"]'),
+          autoUnload: modalEl.querySelector('[data-role="auto-unload"]'),
           loaded: modalEl.querySelector('[data-role="loaded-status"]'),
+          memory: modalEl.querySelector('[data-role="memory"]'),
           saveConfig: modalEl.querySelector('[data-role="save-config"]'),
           load: modalEl.querySelector('[data-role="load"]'),
           unload: modalEl.querySelector('[data-role="unload"]'),
@@ -276737,7 +276756,8 @@ ${text7}`
           els.gpuLayers,
           els.contextSize,
           els.maxTokens,
-          els.temperature
+          els.temperature,
+          els.autoUnload
         ];
         els.buttons = [
           els.detect,
@@ -276761,6 +276781,7 @@ ${text7}`
       }
       function ensureDialog() {
         if (modalEl && modalEl.isConnected) return;
+        stopMetricsPolling();
         if (modalManager && modalManager.isOpen()) modalManager.close();
         modalEl = null;
         modalManager = null;
@@ -276830,6 +276851,55 @@ ${text7}`
         }
         els.gpu.value = current;
       }
+      function populateAutoUnloadOptions(selected) {
+        if (!els || !els.autoUnload) return;
+        const parsed2 = parseAutoUnloadValue(selected);
+        const value2 = Number.isInteger(parsed2) && parsed2 >= AUTO_UNLOAD_MIN && parsed2 <= AUTO_UNLOAD_MAX ? parsed2 : DEFAULT_CONFIG.autoUnloadMinutes;
+        els.autoUnload.textContent = "";
+        const seen = /* @__PURE__ */ new Set();
+        for (const entry of AUTO_UNLOAD_OPTIONS) {
+          const option2 = document.createElement("option");
+          option2.value = String(entry.value);
+          option2.textContent = entry.label;
+          els.autoUnload.appendChild(option2);
+          seen.add(entry.value);
+        }
+        if (!seen.has(value2)) {
+          const option2 = document.createElement("option");
+          option2.value = String(value2);
+          option2.textContent = `After ${value2} minutes`;
+          els.autoUnload.appendChild(option2);
+        }
+        els.autoUnload.value = String(value2);
+      }
+      function renderMemory(metrics) {
+        if (!els || !els.memory) return;
+        const m = metrics && typeof metrics === "object" ? metrics : null;
+        const rss = m && Number.isFinite(Number(m.rss)) ? Number(m.rss) : 0;
+        if (m && m.running === true && rss > 0) {
+          const mb = (rss / (1024 * 1024)).toFixed(1);
+          const pid = Number.isFinite(Number(m.pid)) && Number(m.pid) > 0 ? ` (PID ${Number(m.pid)})` : "";
+          const stateText = m.loaded ? " \u2014 model loaded" : "";
+          els.memory.textContent = `Worker process: ${mb} MB RSS${pid}${stateText}`;
+        } else {
+          els.memory.textContent = "Worker process: not running";
+        }
+      }
+      function stopMetricsPolling() {
+        if (state2.metricsTimer !== null) {
+          clearInterval(state2.metricsTimer);
+          state2.metricsTimer = null;
+        }
+      }
+      async function refreshMetrics(session) {
+        try {
+          const metrics = await callInvoke("local-llama:metrics");
+          if (!isCurrent(session)) return;
+          renderMemory(metrics);
+        } catch {
+          if (isCurrent(session)) renderMemory(null);
+        }
+      }
       function renderLoaded(status2) {
         if (!els || !els.loaded) return;
         if (!status2 || typeof status2 !== "object") {
@@ -276870,6 +276940,7 @@ ${text7}`
         els.contextSize.value = formatConfigNumber(source.contextSize, DEFAULT_CONFIG.contextSize);
         els.maxTokens.value = formatConfigNumber(source.maxTokens, DEFAULT_CONFIG.maxTokens);
         els.temperature.value = formatConfigNumber(source.temperature, DEFAULT_CONFIG.temperature);
+        populateAutoUnloadOptions(source.autoUnloadMinutes);
       }
       function resetView() {
         clearStatus();
@@ -276888,7 +276959,9 @@ ${text7}`
         els.contextSize.value = String(DEFAULT_CONFIG.contextSize);
         els.maxTokens.value = String(DEFAULT_CONFIG.maxTokens);
         els.temperature.value = String(DEFAULT_CONFIG.temperature);
+        populateAutoUnloadOptions(DEFAULT_CONFIG.autoUnloadMinutes);
         renderLoaded(null);
+        renderMemory(null);
       }
       function applyDetectResult(result) {
         if (!els) return;
@@ -276961,15 +277034,23 @@ ${text7}`
           if (!isCurrent(session)) return;
           if (!status2 || typeof status2 !== "object") {
             renderLoaded(null);
+            renderMemory(null);
             return;
           }
           if (status2.config && typeof status2.config === "object") applyConfig(status2.config);
           renderLoaded(status2);
+          if (status2.metrics && typeof status2.metrics === "object") {
+            renderMemory(status2.metrics);
+          } else {
+            renderMemory(null);
+            refreshMetrics(session);
+          }
           if (!status2.loaded && typeof status2.error === "string" && status2.error.trim()) {
             showStatus(sanitizeError(status2.error, "Local model error."), "error");
           }
         } catch (error) {
           if (!isCurrent(session)) return;
+          renderMemory(null);
           const message = sanitizeError(error && error.message, "Could not load local model status.");
           reportError(`Could not load local model status: ${message}`, "error");
         }
@@ -276979,6 +277060,12 @@ ${text7}`
         const trimmed6 = raw.trim();
         if (!/^\d+$/.test(trimmed6)) return NaN;
         return Number(trimmed6);
+      }
+      function parseAutoUnloadValue(raw) {
+        if (typeof raw === "number") {
+          return Number.isInteger(raw) && raw >= 0 ? raw : NaN;
+        }
+        return parseIntegerInput(raw);
       }
       function validateForm({ requireModelPath }) {
         if (!els) return { ok: false, message: "The dialog is not ready." };
@@ -277029,9 +277116,24 @@ ${text7}`
             message: `Temperature must be a number between ${TEMPERATURE_MIN} and ${TEMPERATURE_MAX}.`
           };
         }
+        const autoUnloadMinutes = parseAutoUnloadValue(els.autoUnload.value);
+        if (!Number.isInteger(autoUnloadMinutes) || autoUnloadMinutes < AUTO_UNLOAD_MIN || autoUnloadMinutes > AUTO_UNLOAD_MAX) {
+          return {
+            ok: false,
+            message: "Auto-unload must be Off or a whole number of minutes between 0 and 1440."
+          };
+        }
         return {
           ok: true,
-          patch: { modelPath, gpu, gpuLayers, contextSize, maxTokens, temperature }
+          patch: {
+            modelPath,
+            gpu,
+            gpuLayers,
+            contextSize,
+            maxTokens,
+            temperature,
+            autoUnloadMinutes
+          }
         };
       }
       async function applySelection(selection) {
@@ -277092,6 +277194,7 @@ ${text7}`
             return;
           }
           reportSuccess("Settings saved.");
+          refreshMetrics(session);
         } catch (error) {
           if (!isCurrent(session)) return;
           const message = sanitizeError(error && error.message, "Could not save settings.");
@@ -277131,6 +277234,7 @@ ${text7}`
           renderLoaded({ ...status2, loaded: true, modelName: name, gpuBackend: backend, contextSize });
           const summary = `Loaded ${name} on ${backend} (context ${contextSize})`;
           reportSuccess(summary);
+          refreshMetrics(session);
         } catch (error) {
           if (!isCurrent(session)) return;
           const message = sanitizeError(error && error.message, "Could not load the local model.");
@@ -277154,6 +277258,7 @@ ${text7}`
           const status2 = result && result.status && typeof result.status === "object" ? result.status : { loaded: false };
           renderLoaded(status2);
           reportSuccess("Model unloaded.");
+          refreshMetrics(session);
         } catch (error) {
           if (!isCurrent(session)) return;
           const message = sanitizeError(error && error.message, "Could not unload the model.");
@@ -277304,6 +277409,7 @@ ${text7}`
         }
       }
       function handleModalClose() {
+        stopMetricsPolling();
         state2.open = false;
         state2.busy = false;
         state2.detecting = false;
@@ -277338,6 +277444,11 @@ ${text7}`
           }
           loadStatus(session);
           detectHardware(session);
+          stopMetricsPolling();
+          if (isCurrent(session)) refreshMetrics(session);
+          state2.metricsTimer = setInterval(() => {
+            if (isCurrent(session)) refreshMetrics(session);
+          }, 2500);
         });
       }
       function closeLocalModelsDialog() {
@@ -277967,7 +278078,9 @@ ${content2}`);
             const estTokens = Math.ceil((chars + summaryChars) / 4);
             const loaded3 = Boolean(localStatusCache && localStatusCache.loaded);
             const gpu = localStatusCache && localStatusCache.gpuBackend ? ` (${localStatusCache.gpuBackend})` : "";
-            usageSummaryEl.textContent = `Usage estimate: latest chat ${messages.length} message${messages.length === 1 ? "" : "s"}${summaryChars ? " + compacted summary" : ""} \xB7 ~${estTokens} tokens (chars \xF7 4 estimate). Context budget ${budget} chars (~${Math.ceil(budget / 4)} tokens) in up to ${blocks2} blocks; top ${topK} passages retrieved per ask. Local GGUF: ${loaded3 ? `loaded${gpu}` : "not loaded"} \xB7 window ${ctxSize} tokens \xB7 output limit ${maxTokens} tokens.`;
+            const metrics = localStatusCache && typeof localStatusCache.metrics === "object" ? localStatusCache.metrics : null;
+            const workerMem = loaded3 && metrics && metrics.running === true && Number(metrics.rss) > 0 ? ` \xB7 worker ${Math.round(Number(metrics.rss) / 1048576)} MB` : "";
+            usageSummaryEl.textContent = `Usage estimate: latest chat ${messages.length} message${messages.length === 1 ? "" : "s"}${summaryChars ? " + compacted summary" : ""} \xB7 ~${estTokens} tokens (chars \xF7 4 estimate). Context budget ${budget} chars (~${Math.ceil(budget / 4)} tokens) in up to ${blocks2} blocks; top ${topK} passages retrieved per ask. Local GGUF: ${loaded3 ? `loaded${gpu}${workerMem}` : "not loaded"} \xB7 window ${ctxSize} tokens \xB7 output limit ${maxTokens} tokens.`;
           };
           let profiles = {};
           let activeProvider = "";
@@ -278327,9 +278440,14 @@ ${content2}`);
                 if (result && result.status && typeof result.status === "object") {
                   localStatusCache = result.status;
                 } else if (localStatusCache) {
-                  localStatusCache = { ...localStatusCache, loaded: false, gpuBackend: null };
+                  localStatusCache = {
+                    ...localStatusCache,
+                    loaded: false,
+                    gpuBackend: null,
+                    metrics: null
+                  };
                 } else {
-                  localStatusCache = { loaded: false, gpuBackend: null };
+                  localStatusCache = { loaded: false, gpuBackend: null, metrics: null };
                 }
                 updateUsageSummary();
                 setStatus("Local model unloaded.");

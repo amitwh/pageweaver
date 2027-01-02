@@ -19,6 +19,7 @@ const {
   embedTexts,
   cosineSimilarity,
   createLocalEmbeddingEngine,
+  createNeuralEmbeddingEngine,
   hybridRank,
   createHybridEmbeddingEngine,
 } = LocalEmbeddings;
@@ -466,6 +467,151 @@ describe('hybrid ranking', () => {
   });
 });
 
+describe('createNeuralEmbeddingEngine', () => {
+  function keywordEmbedder(calls = null) {
+    return async (texts) => {
+      if (calls) calls.push(texts.slice());
+      return texts.map((text) => {
+        const lower = String(text).toLowerCase();
+        if (lower.includes('negative')) return [-1, -1, 0];
+        return [
+          lower.includes('rust') ? 1 : 0,
+          lower.includes('banana') ? 1 : 0,
+          lower.includes('bread') ? 1 : 0,
+        ];
+      });
+    };
+  }
+
+  test('exposes the documented shape and ranks chunks by cosine similarity', async () => {
+    const embed = jest.fn(keywordEmbedder());
+    const engine = createNeuralEmbeddingEngine({ embed, modelName: ' test-model ' });
+    expect(engine.name).toBe('neural:test-model');
+    expect(engine.isNeural).toBe(true);
+    expect(engine.isLocalEmbedding).toBe(true);
+    expect(typeof engine.rank).toBe('function');
+
+    const hits = await engine.rank('banana', [
+      { path: 'a.md', content: 'rust async runtime', mtimeMs: 10, offset: 0 },
+      { path: 'b.md', content: 'banana bread recipe', mtimeMs: 20, offset: 5 },
+      { path: 'c.md', content: 'unrelated prose', mtimeMs: 30, offset: 0 },
+      { path: 'd.md', content: 'negative banana', mtimeMs: 40, offset: 0 },
+    ]);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toMatchObject({
+      filePath: 'b.md',
+      mtimeMs: 20,
+      offset: 5,
+      matchedTerms: ['banana'],
+    });
+    expect(hits[0].score).toBeCloseTo(Math.SQRT1_2, 10);
+    expect(typeof hits[0].snippet).toBe('string');
+    expect(hits[0].snippet).toContain('banana');
+  });
+
+  test('orders hits by descending score', async () => {
+    const engine = createNeuralEmbeddingEngine({ embed: keywordEmbedder() });
+    const hits = await engine.rank('rust banana bread', [
+      { path: 'a.md', content: 'rust only' },
+      { path: 'b.md', content: 'rust and bread' },
+      { path: 'c.md', content: 'banana only' },
+    ]);
+    expect(hits.map((h) => h.filePath)).toEqual(['b.md', 'a.md', 'c.md']);
+  });
+
+  test('caches text vectors across ranks and embeds new question text only', async () => {
+    const calls = [];
+    const embed = async (texts) => {
+      calls.push(texts.slice());
+      return texts.map((text) => [text.toLowerCase().includes('rust') ? 1 : 0, 1]);
+    };
+    const engine = createNeuralEmbeddingEngine({ embed });
+    const chunks = [
+      { path: 'a.md', content: 'rust async' },
+      { path: 'b.md', content: 'banana bread' },
+    ];
+    await engine.rank('rust', chunks);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual(['rust', 'rust async', 'banana bread']);
+
+    await engine.rank('rust', chunks);
+    expect(calls).toHaveLength(1);
+
+    await engine.rank('banana', chunks);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual(['banana']);
+  });
+
+  test('batches uncached texts according to batchSize', async () => {
+    const batchLengths = [];
+    const embed = async (texts) => {
+      batchLengths.push(texts.length);
+      return texts.map(() => [1, 0]);
+    };
+    const engine = createNeuralEmbeddingEngine({ embed, batchSize: 2 });
+    await engine.rank('rust', [
+      { path: 'a.md', content: 'one' },
+      { path: 'b.md', content: 'two' },
+      { path: 'c.md', content: 'three' },
+      { path: 'd.md', content: 'four' },
+    ]);
+    expect(batchLengths).toEqual([2, 2, 1]);
+  });
+
+  test('throws synchronously when embed is missing or not a function', () => {
+    expect(() => createNeuralEmbeddingEngine()).toThrow(TypeError);
+    expect(() => createNeuralEmbeddingEngine({ embed: 'nope' })).toThrow(TypeError);
+  });
+
+  test('rejects when the embedder returns the wrong vector count', async () => {
+    const engine = createNeuralEmbeddingEngine({
+      embed: async () => [[1, 0]],
+    });
+    await expect(engine.rank('rust', [{ path: 'a.md', content: 'rust' }])).rejects.toThrow(
+      'Embedding backend returned an unexpected vector count.'
+    );
+  });
+
+  test('rejects when the embedder returns an invalid vector', async () => {
+    const emptyVectorEngine = createNeuralEmbeddingEngine({
+      embed: async (texts) => texts.map(() => []),
+    });
+    await expect(
+      emptyVectorEngine.rank('rust', [{ path: 'a.md', content: 'rust' }])
+    ).rejects.toThrow('Embedding backend returned an invalid vector.');
+
+    const nonVectorEngine = createNeuralEmbeddingEngine({
+      embed: async (texts) => texts.map(() => 'not-a-vector'),
+    });
+    await expect(
+      nonVectorEngine.rank('rust', [{ path: 'a.md', content: 'rust' }])
+    ).rejects.toThrow('Embedding backend returned an invalid vector.');
+  });
+
+  test('truncates chunk content to maxChunkChars before embedding', async () => {
+    const received = [];
+    const embed = async (texts) => {
+      received.push(...texts);
+      return texts.map((text) => [text.length]);
+    };
+    const engine = createNeuralEmbeddingEngine({ embed, maxChunkChars: 10 });
+    const long = 'x'.repeat(25);
+    const hits = await engine.rank('query', [{ path: 'a.md', content: long }]);
+    expect(received).toEqual(['query', 'x'.repeat(10)]);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].snippet.endsWith('…')).toBe(true);
+  });
+
+  test('returns [] for empty question or chunks without calling the embedder', async () => {
+    const embed = jest.fn();
+    const engine = createNeuralEmbeddingEngine({ embed });
+    expect(await engine.rank('rust', [])).toEqual([]);
+    expect(await engine.rank('', [{ path: 'a.md', content: 'rust' }])).toEqual([]);
+    expect(await engine.rank('   ', [{ path: 'a.md', content: 'rust' }])).toEqual([]);
+    expect(embed).not.toHaveBeenCalled();
+  });
+});
+
 describe('SemanticEngine integration', () => {
   test("getEngine('local') returns the local hashing engine", async () => {
     const engine = await SemanticEngine.getEngine('local');
@@ -513,6 +659,7 @@ describe('SemanticEngine integration', () => {
   });
 
   test('existing tf-idf / unknown / transformers fallback behavior is unchanged', async () => {
+    SemanticEngine.setNeuralEmbedderProvider(null);
     const tfidf = await SemanticEngine.getEngine('tf-idf');
     expect(tfidf.name).toBe('tf-idf');
     expect(tfidf.isNeural).toBe(false);
@@ -521,7 +668,8 @@ describe('SemanticEngine integration', () => {
     expect(unknown.name).toBe('tf-idf');
 
     const transformers = await SemanticEngine.getEngine('transformers', { allowRemote: false });
-    expect(transformers.name).toBe('tf-idf');
+    expect(transformers.name).toBe('hybrid');
     expect(transformers.isNeural).toBe(false);
+    expect(transformers.isLocalEmbedding).toBe(true);
   });
 });

@@ -39,6 +39,7 @@ function baseStatus(overrides = {}) {
     contextSize: 4096,
     gpuLayers: 'auto',
     error: null,
+    metrics: { running: false, pid: null, rss: 0, loaded: false },
     config: {
       modelPath: '',
       contextSize: 4096,
@@ -46,6 +47,7 @@ function baseStatus(overrides = {}) {
       gpuLayers: 'auto',
       maxTokens: 1024,
       temperature: 0.7,
+      autoUnloadMinutes: 15,
     },
     ...overrides,
   };
@@ -72,6 +74,8 @@ function makeInvoke(handlers = {}) {
         return baseStatus();
       case 'local-llama:detect':
         return baseDetect();
+      case 'local-llama:metrics':
+        return { running: false, pid: null, rss: 0, loaded: false };
       case 'local-llama:save-config':
         return { success: true, config: { ...baseStatus().config, ...(payload || {}) } };
       case 'local-llama:load': {
@@ -389,6 +393,7 @@ describe('Local Models dialog', () => {
       contextSize: 4096,
       maxTokens: 1024,
       temperature: 0.7,
+      autoUnloadMinutes: 15,
     });
 
     fillValid(modal, {
@@ -406,6 +411,7 @@ describe('Local Models dialog', () => {
       contextSize: 8192,
       maxTokens: 512,
       temperature: 0.3,
+      autoUnloadMinutes: 15,
     });
     expect(role('status', modal).textContent).toBe('Settings saved.');
     expect(role('status', modal).classList.contains('local-models-status--success')).toBe(true);
@@ -441,6 +447,7 @@ describe('Local Models dialog', () => {
       contextSize: 8192,
       maxTokens: 512,
       temperature: 0.2,
+      autoUnloadMinutes: 15,
     });
 
     loadDeferred.resolve({
@@ -543,6 +550,7 @@ describe('Local Models dialog', () => {
       contextSize: 4096,
       maxTokens: 1024,
       temperature: 0.7,
+      autoUnloadMinutes: 15,
     });
     expect(onUse).toHaveBeenCalledWith({
       provider: 'local-gguf',
@@ -955,5 +963,167 @@ describe('Local Models dialog', () => {
 
     closeLocalModelsDialog();
     await expect(promise).resolves.toBe(false);
+  });
+
+  test('auto-unload select renders defaults, offers Off and saves the chosen value', async () => {
+    const invoke = makeInvoke();
+    const { promise, modal } = await openLocalModels({ invoke });
+
+    const select = role('auto-unload', modal);
+    expect(select).not.toBeNull();
+    expect(select.value).toBe('15');
+    expect(Array.from(select.options).map((option) => option.value)).toEqual([
+      '0',
+      '5',
+      '10',
+      '15',
+      '30',
+      '60',
+    ]);
+    expect(select.options[0].textContent).toBe('Off');
+    expect(select.options[3].textContent).toBe('After 15 minutes');
+
+    select.value = '0';
+    role('save-config', modal).click();
+    await flush();
+    expect(callsTo(invoke, 'local-llama:save-config')[0][1].autoUnloadMinutes).toBe(0);
+
+    select.value = '';
+    role('save-config', modal).click();
+    await flush();
+    expect(callsTo(invoke, 'local-llama:save-config')).toHaveLength(1);
+    assertErrorShown(modal, /Auto-unload must be Off/);
+
+    closeLocalModelsDialog();
+    await expect(promise).resolves.toBe(false);
+  });
+
+  test('auto-unload keeps a saved non-standard value and offers it', async () => {
+    const invoke = makeInvoke({
+      'local-llama:status': baseStatus({
+        config: {
+          modelPath: '',
+          contextSize: 4096,
+          gpu: 'auto',
+          gpuLayers: 'auto',
+          maxTokens: 1024,
+          temperature: 0.7,
+          autoUnloadMinutes: 20,
+        },
+      }),
+    });
+    const { promise, modal } = await openLocalModels({ invoke });
+    const select = role('auto-unload', modal);
+    expect(select.value).toBe('20');
+    const extra = Array.from(select.options).find((option) => option.value === '20');
+    expect(extra).toBeTruthy();
+    expect(extra.textContent).toBe('After 20 minutes');
+
+    role('save-config', modal).click();
+    await flush();
+    expect(callsTo(invoke, 'local-llama:save-config')[0][1].autoUnloadMinutes).toBe(20);
+
+    closeLocalModelsDialog();
+    await expect(promise).resolves.toBe(false);
+  });
+
+  test('renders worker process memory from metrics and status', async () => {
+    const runningMetrics = {
+      running: true,
+      pid: 4321,
+      rss: 256 * 1024 * 1024,
+      loaded: true,
+      modelName: 'tiny.gguf',
+    };
+    const invoke = makeInvoke({
+      'local-llama:status': baseStatus({
+        loaded: true,
+        modelName: 'tiny.gguf',
+        metrics: runningMetrics,
+      }),
+      'local-llama:metrics': runningMetrics,
+    });
+    let opened = await openLocalModels({ invoke });
+    let modal = opened.modal;
+    expect(role('memory', modal).textContent).toBe(
+      'Worker process: 256.0 MB RSS (PID 4321) — model loaded'
+    );
+    closeLocalModelsDialog();
+    await expect(opened.promise).resolves.toBe(false);
+
+    const stoppedInvoke = makeInvoke({
+      'local-llama:status': baseStatus({
+        metrics: { running: false, pid: null, rss: 0, loaded: false },
+      }),
+    });
+    opened = await openLocalModels({ invoke: stoppedInvoke });
+    modal = opened.modal;
+    expect(role('memory', modal).textContent).toBe('Worker process: not running');
+    closeLocalModelsDialog();
+    await expect(opened.promise).resolves.toBe(false);
+  });
+
+  test('unload refreshes metrics and shows worker not running', async () => {
+    const runningMetrics = {
+      running: true,
+      pid: 99,
+      rss: 128 * 1024 * 1024,
+      loaded: true,
+    };
+    const stoppedMetrics = { running: false, pid: null, rss: 0, loaded: false };
+    let metricsCalls = 0;
+    const invoke = makeInvoke({
+      'local-llama:status': baseStatus({
+        loaded: true,
+        modelName: 'tiny.gguf',
+        metrics: runningMetrics,
+      }),
+      'local-llama:metrics': () => {
+        metricsCalls += 1;
+        return metricsCalls === 1 ? runningMetrics : stoppedMetrics;
+      },
+      'local-llama:unload': { success: true, status: baseStatus({ loaded: false }) },
+    });
+    const { promise, modal } = await openLocalModels({ invoke });
+    expect(role('memory', modal).textContent).toContain('128.0 MB RSS');
+
+    role('unload', modal).click();
+    await flush();
+    expect(callsTo(invoke, 'local-llama:metrics').length).toBeGreaterThanOrEqual(2);
+    expect(role('memory', modal).textContent).toBe('Worker process: not running');
+
+    closeLocalModelsDialog();
+    await expect(promise).resolves.toBe(false);
+  });
+
+  test('polls worker metrics on an interval and updates the memory line', async () => {
+    let poll = 0;
+    const running = { running: true, pid: 77, rss: 64 * 1024 * 1024, loaded: true };
+    const stopped = { running: false, pid: null, rss: 0, loaded: false };
+    const invoke = makeInvoke({
+      'local-llama:status': baseStatus({
+        loaded: true,
+        modelName: 'tiny.gguf',
+        metrics: running,
+      }),
+      'local-llama:metrics': () => {
+        poll += 1;
+        return poll <= 1 ? running : stopped;
+      },
+    });
+    const intervalSpy = jest.spyOn(global, 'setInterval');
+    try {
+      const { promise, modal } = await openLocalModels({ invoke });
+      expect(role('memory', modal).textContent).toContain('64.0 MB RSS');
+      const call = intervalSpy.mock.calls.find((entry) => entry[1] === 2500);
+      expect(call).toBeTruthy();
+      call[0]();
+      await flush();
+      expect(role('memory', modal).textContent).toBe('Worker process: not running');
+      closeLocalModelsDialog();
+      await expect(promise).resolves.toBe(false);
+    } finally {
+      intervalSpy.mockRestore();
+    }
   });
 });

@@ -13,8 +13,9 @@
  *   - Recency weight is doubled: "last week" implies the user wants fresh
  *     content, not old material
  *
- * Future upgrade path: swap `WorkspaceSearch.search` for a vector-similarity
- * call (transformers.js in the renderer, or a sidecar process). The public
+ * Future upgrade path: swap `WorkspaceSearch.search` for one of the offline
+ * embedding engines exposed by `SemanticEngine` (local-hash, hybrid, or the
+ * neural tier backed by the built-in Local GGUF embedder). The public
  * shape — {question, chunks:[{filePath, snippet, score}]} — stays the same.
  *
  * @module DocQA
@@ -173,9 +174,10 @@ function chunkDocument(content, maxChunkChars = 800) {
  * @param {Array<{path:string, content:string, mtimeMs?:number}>} args.files
  * @param {number} [args.topK=5] number of chunks to return
  * @param {number} [args.nowMs=Date.now()]
- * @param {object} [args.engine] Optional SemanticEngine instance. When
- *   omitted, the default TF-idF engine is used. Pass a neural engine to
- *   swap in semantic embeddings.
+ * @param {object|string} [args.engine] Optional SemanticEngine instance or
+ *   engine name (e.g. 'local', 'hybrid', 'neural'). When omitted, the
+ *   default TF-idf engine is used. Pass a neural or local embedding engine
+ *   to swap in semantic embeddings.
  * @returns {{question:string, chunks:Array<{filePath:string, snippet:string, score:number, mtimeMs:number}>}}
  */
 async function ask({ question, files, topK = 5, nowMs = Date.now(), engine = null }) {
@@ -203,15 +205,19 @@ async function ask({ question, files, topK = 5, nowMs = Date.now(), engine = nul
     return { question: String(question), chunks: [] };
   }
 
-  // Resolve engine (default = tf-idf)
-  const eng = engine || SemanticEngine.defaultEngine();
+  // Resolve engine (default = tf-idf). String names go through SemanticEngine.
+  let eng = engine;
+  if (typeof engine === 'string' && engine.trim()) {
+    eng = await SemanticEngine.getEngine(engine.trim());
+  }
+  const resolvedEngine = eng || SemanticEngine.defaultEngine();
 
   let chunkHits;
-  if (eng.isNeural || eng.isLocalEmbedding) {
+  if (resolvedEngine.isNeural || resolvedEngine.isLocalEmbedding) {
     // Neural or local embedding engine: rank directly on the question
     // against the whole chunk corpus (no lexical prefilter, which would
     // discard semantically-related passages that lack exact query terms).
-    chunkHits = await eng.rank(cleaned, chunkCorpus);
+    chunkHits = await resolvedEngine.rank(cleaned, chunkCorpus);
   } else {
     // TF-idF: broad doc pass first (caps the chunk corpus), then chunk rank.
     const docHits = WorkspaceSearch.search({ query: cleaned, files, limit: 20, nowMs });

@@ -80,7 +80,8 @@ function configsEqual(a, b) {
     a.gpu === b.gpu &&
     a.gpuLayers === b.gpuLayers &&
     a.maxTokens === b.maxTokens &&
-    a.temperature === b.temperature
+    a.temperature === b.temperature &&
+    a.autoUnloadMinutes === b.autoUnloadMinutes
   );
 }
 
@@ -166,6 +167,7 @@ function defaultSpawnWorker(workerPath) {
  * @param {string} [options.workerPath] Path to `LocalLlamaWorker.js`
  * @param {(workerPath: string) => object} [options.spawnWorker] Worker adapter factory
  * @param {number} [options.killExitTimeoutMs] Max wait for a killed worker to exit
+ * @param {((status: object) => void)|null} [options.onAutoUnload] Called with the status after the idle auto-unload timer unloads the model
  * @returns {object} Manager-compatible host API
  */
 function createLocalLlamaHost({
@@ -177,6 +179,7 @@ function createLocalLlamaHost({
   workerPath,
   spawnWorker,
   killExitTimeoutMs = 2000,
+  onAutoUnload = null,
 } = {}) {
   // Reserved for interface parity; the worker validates model paths itself.
   void fsImpl;
@@ -206,9 +209,53 @@ function createLocalLlamaHost({
   let disposed = false;
   let nextId = 1;
   let cachedModule = null;
+  let autoUnloadTimer = null;
+  let activityPending = 0;
 
   /** Pending request entries keyed by request id. */
   const pending = new Map();
+
+  function clearAutoUnloadTimer() {
+    if (autoUnloadTimer) {
+      clearTimeout(autoUnloadTimer);
+      autoUnloadTimer = null;
+    }
+  }
+
+  function armAutoUnloadTimer() {
+    clearAutoUnloadTimer();
+    if (disposed) return;
+    const minutes = config.autoUnloadMinutes;
+    if (!workerRecord || !(minutes > 0)) return;
+    if (activityPending > 0) return;
+    autoUnloadTimer = setTimeout(async () => {
+      autoUnloadTimer = null;
+      if (!workerRecord || disposed || activityPending > 0) {
+        armAutoUnloadTimer();
+        return;
+      }
+      try {
+        await unloadModel();
+      } catch {
+        // Auto-unload is best-effort; the timer is already disarmed.
+      }
+      try {
+        if (typeof onAutoUnload === 'function') onAutoUnload(getStatus());
+      } catch {
+        // Consumer callbacks must not break the timer callback.
+      }
+    }, minutes * 60 * 1000);
+    if (autoUnloadTimer && typeof autoUnloadTimer.unref === 'function') {
+      autoUnloadTimer.unref();
+    }
+  }
+
+  function settleActivity(entry) {
+    if (!entry || !entry.isActivity) return;
+    entry.isActivity = false;
+    if (activityPending > 0) activityPending -= 1;
+    if (activityPending === 0) armAutoUnloadTimer();
+  }
 
   function getConfig() {
     return { ...config };
@@ -224,6 +271,7 @@ function createLocalLlamaHost({
         // Fire-and-forget; a dead worker is cleaned up by its exit event.
       }
     }
+    armAutoUnloadTimer();
     return { ...config };
   }
 
@@ -303,6 +351,7 @@ function createLocalLlamaHost({
       pending.delete(id);
       entry.cleanup();
       entry.reject(makeHostError(message, code));
+      settleActivity(entry);
     }
   }
 
@@ -349,6 +398,7 @@ function createLocalLlamaHost({
     applyWorkerSnapshot(message);
     if (message.ok) {
       entry.resolve(message.result);
+      settleActivity(entry);
       return;
     }
     const info = message.error && typeof message.error === 'object' ? message.error : {};
@@ -360,6 +410,7 @@ function createLocalLlamaHost({
     );
     err.status = message.status;
     entry.reject(err);
+    settleActivity(entry);
   }
 
   function handleWorkerExit(record, code, signal) {
@@ -376,6 +427,7 @@ function createLocalLlamaHost({
       return;
     }
     workerRecord = null;
+    clearAutoUnloadTimer();
     rejectPendingForRecord(
       record,
       intentional ? 'The local model was unloaded.' : 'The local model process stopped unexpectedly.',
@@ -441,7 +493,12 @@ function createLocalLlamaHost({
     }
 
     const id = nextId++;
-    const { signal, onToken } = options;
+    const { signal, onToken, activity = true } = options;
+    const isActivity = activity !== false;
+    if (isActivity) {
+      clearAutoUnloadTimer();
+      activityPending += 1;
+    }
     return new Promise((resolve, reject) => {
       const canListen = Boolean(signal && typeof signal.addEventListener === 'function');
       const onAbort = () => {
@@ -455,6 +512,7 @@ function createLocalLlamaHost({
         resolve,
         reject,
         record,
+        isActivity,
         onToken: typeof onToken === 'function' ? onToken : null,
         cleanup: () => {
           if (canListen && typeof signal.removeEventListener === 'function') {
@@ -475,6 +533,7 @@ function createLocalLlamaHost({
             'local_worker_send_failed'
           )
         );
+        settleActivity(entry);
         return;
       }
       if (signal && signal.aborted) onAbort();
@@ -503,6 +562,7 @@ function createLocalLlamaHost({
   async function terminateWorker(message, code, stopReason) {
     const record = workerRecord;
     if (!record) return;
+    clearAutoUnloadTimer();
     record.stopping = true;
     record.stopReason = stopReason;
     workerRecord = null;
@@ -562,6 +622,7 @@ function createLocalLlamaHost({
   }
 
   async function unloadModel() {
+    clearAutoUnloadTimer();
     await terminateWorker(
       'The local model was unloaded.',
       'local_unloaded',
@@ -576,6 +637,7 @@ function createLocalLlamaHost({
 
   async function dispose() {
     disposed = true;
+    clearAutoUnloadTimer();
     await terminateWorker(
       'The local model host was shut down.',
       'local_disposed',
@@ -586,6 +648,41 @@ function createLocalLlamaHost({
     gpuBackend = null;
     error = null;
     return getStatus();
+  }
+
+  async function getMetrics() {
+    const modelName = modelNameFromPath(config.modelPath);
+    if (!workerRecord) {
+      return {
+        running: false,
+        pid: null,
+        rss: 0,
+        heapUsed: 0,
+        external: 0,
+        loaded,
+        modelName,
+      };
+    }
+    try {
+      const result = await sendRequest('metrics', {}, { activity: false });
+      return {
+        ...result,
+        running: true,
+        loaded,
+        modelName,
+        gpuBackend: gpuBackend || null,
+      };
+    } catch {
+      return {
+        running: false,
+        pid: null,
+        rss: 0,
+        heapUsed: 0,
+        external: 0,
+        loaded: false,
+        modelName,
+      };
+    }
   }
 
   function isRunning() {
@@ -603,6 +700,7 @@ function createLocalLlamaHost({
     generate,
     embed,
     dispose,
+    getMetrics,
     isRunning,
   };
 }

@@ -303,6 +303,7 @@ describe('LocalLlama', () => {
         gpuLayers: 'auto',
         maxTokens: 1024,
         temperature: 0.7,
+        autoUnloadMinutes: 15,
       });
       expect(GPU_MODES).toEqual(['auto', 'metal', 'cuda', 'vulkan', 'cpu']);
     });
@@ -332,6 +333,18 @@ describe('LocalLlama', () => {
       expect(normalizeConfig({ temperature: 'hot' }).temperature).toBe(0.7);
     });
 
+    it('normalizes autoUnloadMinutes with 0 preserved and bounds clamped', () => {
+      expect(normalizeConfig({}).autoUnloadMinutes).toBe(15);
+      expect(normalizeConfig({ autoUnloadMinutes: undefined }).autoUnloadMinutes).toBe(15);
+      expect(normalizeConfig({ autoUnloadMinutes: 0 }).autoUnloadMinutes).toBe(0);
+      expect(normalizeConfig({ autoUnloadMinutes: -5 }).autoUnloadMinutes).toBe(0);
+      expect(normalizeConfig({ autoUnloadMinutes: 2000 }).autoUnloadMinutes).toBe(1440);
+      expect(normalizeConfig({ autoUnloadMinutes: 1440 }).autoUnloadMinutes).toBe(1440);
+      expect(normalizeConfig({ autoUnloadMinutes: 'abc' }).autoUnloadMinutes).toBe(15);
+      expect(normalizeConfig({ autoUnloadMinutes: '30' }).autoUnloadMinutes).toBe(30);
+      expect(normalizeConfig({ autoUnloadMinutes: 12.6 }).autoUnloadMinutes).toBe(13);
+    });
+
     it('validates gpu mode and gpuLayers', () => {
       for (const mode of GPU_MODES) {
         expect(normalizeConfig({ gpu: mode }).gpu).toBe(mode);
@@ -353,7 +366,15 @@ describe('LocalLlama', () => {
     it('drops unknown keys', () => {
       const normalized = normalizeConfig({ apiKey: 'secret', extra: true });
       expect(Object.keys(normalized).sort()).toEqual(
-        ['contextSize', 'gpu', 'gpuLayers', 'maxTokens', 'modelPath', 'temperature'].sort()
+        [
+          'autoUnloadMinutes',
+          'contextSize',
+          'gpu',
+          'gpuLayers',
+          'maxTokens',
+          'modelPath',
+          'temperature',
+        ].sort()
       );
     });
   });
@@ -456,6 +477,7 @@ describe('LocalLlama', () => {
         gpuLayers: 13,
         maxTokens: 64,
         temperature: 2,
+        autoUnloadMinutes: 15,
       });
       expect(h.loadModule).not.toHaveBeenCalled();
     });
@@ -471,6 +493,7 @@ describe('LocalLlama', () => {
         gpuLayers: 'auto',
         maxTokens: 500,
         temperature: 0.7,
+        autoUnloadMinutes: 15,
       });
       expect(h.store.set).toHaveBeenCalledWith('localLlama', saved);
       expect(h.store.data.get('localLlama')).toEqual(saved);
@@ -846,6 +869,7 @@ describe('LocalLlama', () => {
         gpuLayers: 24,
         maxTokens: 1024,
         temperature: 0.7,
+        autoUnloadMinutes: 15,
       });
     });
 

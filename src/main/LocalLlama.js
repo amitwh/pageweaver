@@ -30,6 +30,7 @@ const DEFAULT_LOCAL_LLAMA_CONFIG = Object.freeze({
   gpuLayers: 'auto',
   maxTokens: 1024,
   temperature: 0.7,
+  autoUnloadMinutes: 15,
 });
 
 const GPU_MODES = Object.freeze(['auto', 'metal', 'cuda', 'vulkan', 'cpu']);
@@ -117,7 +118,7 @@ function normalizeGpuLayers(value) {
  * characters (returns `''`).
  *
  * @param {object} [raw]
- * @returns {{modelPath:string,contextSize:number,gpu:string,gpuLayers:'auto'|'max'|number,maxTokens:number,temperature:number}}
+ * @returns {{modelPath:string,contextSize:number,gpu:string,gpuLayers:'auto'|'max'|number,maxTokens:number,temperature:number,autoUnloadMinutes:number}}
  */
 function normalizeConfig(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
@@ -134,6 +135,12 @@ function normalizeConfig(raw) {
     gpuLayers: normalizeGpuLayers(source.gpuLayers),
     maxTokens: toBoundedInt(source.maxTokens, MAX_TOKENS_MIN, MAX_TOKENS_MAX, defaults.maxTokens),
     temperature: toBoundedFloat(source.temperature, 0, 2, defaults.temperature),
+    autoUnloadMinutes: toBoundedInt(
+      source.autoUnloadMinutes,
+      0,
+      1440,
+      defaults.autoUnloadMinutes
+    ),
   };
 }
 

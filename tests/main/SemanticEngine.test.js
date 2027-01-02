@@ -2,12 +2,24 @@
  * @jest-environment node
  *
  * SemanticEngine tests — verify the engine interface contract and the
- * fallback path. The neural engine itself isn't loaded in tests (no
- * @xenova/transformers dep installed in CI); we just verify the
- * graceful fallback behavior.
+ * offline neural tier — provider resolution, fallback to hybrid local-hash
+ * embeddings, and the deprecated `transformers` alias.
  */
 const SemanticEngine = require('../../src/main/SemanticEngine');
 const WorkspaceSearch = require('../../src/main/WorkspaceSearch');
+
+function fakeEmbed(texts) {
+  return Promise.resolve(
+    texts.map((text) => {
+      const lower = text.toLowerCase();
+      return [lower.includes('banana') ? 1 : 0, lower.includes('rust') ? 1 : 0];
+    })
+  );
+}
+
+afterEach(() => {
+  SemanticEngine.setNeuralEmbedderProvider(null);
+});
 
 describe('SemanticEngine.defaultEngine', () => {
   test('returns an engine object with the right shape', () => {
@@ -57,12 +69,105 @@ describe('SemanticEngine.getEngine', () => {
     expect(e.name).toBe('tf-idf');
   });
 
-  test('neural engine falls back to tf-idf when @xenova/transformers is missing', async () => {
-    // No install of @xenova/transformers in CI; the require() inside
-    // neuralEngine() should fail and fall back.
+  test('transformers alias without a provider falls back to hybrid', async () => {
     const e = await SemanticEngine.getEngine('transformers', { allowRemote: false });
+    expect(e.name).toBe('hybrid');
     expect(e.isNeural).toBe(false);
-    expect(e.name).toBe('tf-idf');
+    expect(e.isLocalEmbedding).toBe(true);
+  });
+
+  test('neural engine without a provider falls back to hybrid', async () => {
+    const e = await SemanticEngine.getEngine('neural');
+    expect(e.name).toBe('hybrid');
+    expect(e.isNeural).toBe(false);
+    expect(e.isLocalEmbedding).toBe(true);
+  });
+
+  test('provider returning { embed, modelName } builds a neural engine', async () => {
+    SemanticEngine.setNeuralEmbedderProvider(async () => ({
+      embed: fakeEmbed,
+      modelName: 'local-test-model',
+    }));
+    expect(typeof SemanticEngine.getNeuralEmbedderProvider()).toBe('function');
+
+    const e = await SemanticEngine.getEngine('neural');
+    expect(e.isNeural).toBe(true);
+    expect(e.isLocalEmbedding).toBe(true);
+    expect(e.name).toBe('neural:local-test-model');
+
+    const hits = await e.rank('banana', [
+      { path: 'a.md', content: 'rust async', mtimeMs: 1 },
+      { path: 'b.md', content: 'banana bread', mtimeMs: 2 },
+    ]);
+    expect(hits.map((h) => h.filePath)).toEqual(['b.md']);
+  });
+
+  test('provider returning a bare function is accepted', async () => {
+    SemanticEngine.setNeuralEmbedderProvider(async () => fakeEmbed);
+    const e = await SemanticEngine.getEngine('neural');
+    expect(e.isNeural).toBe(true);
+    expect(e.name).toBe('neural:local-gguf');
+
+    const hits = await e.rank('rust', [
+      { path: 'a.md', content: 'rust async' },
+      { path: 'b.md', content: 'banana bread' },
+    ]);
+    expect(hits.map((h) => h.filePath)).toEqual(['a.md']);
+  });
+
+  test('provider resolving to null falls back to hybrid', async () => {
+    SemanticEngine.setNeuralEmbedderProvider(async () => null);
+    const e = await SemanticEngine.getEngine('neural');
+    expect(e.name).toBe('hybrid');
+    expect(e.isNeural).toBe(false);
+  });
+
+  test('getEngine accepts direct embed/embedder options and model name overrides', async () => {
+    const direct = await SemanticEngine.getEngine('neural', { embed: fakeEmbed });
+    expect(direct.isNeural).toBe(true);
+    expect(direct.name).toBe('neural:local-gguf');
+
+    const aliased = await SemanticEngine.getEngine('local-gguf', { embed: fakeEmbed });
+    expect(aliased.name).toBe('neural:local-gguf');
+
+    const embedderOpt = await SemanticEngine.getEngine('neural', {
+      embedder: fakeEmbed,
+      modelName: 'custom-model',
+    });
+    expect(embedderOpt.name).toBe('neural:custom-model');
+
+    const transformers = await SemanticEngine.getEngine('transformers:custom-model', {
+      embed: fakeEmbed,
+    });
+    expect(transformers.name).toBe('neural:custom-model');
+  });
+
+  test('runtime embedding failure falls back to hybrid local-hash ranking', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      SemanticEngine.setNeuralEmbedderProvider(async () => ({
+        modelName: 'broken-model',
+        embed: async () => {
+          throw new Error('gguf worker offline');
+        },
+      }));
+      const e = await SemanticEngine.getEngine('neural');
+      expect(e.isNeural).toBe(true);
+      expect(e.name).toBe('neural:broken-model');
+
+      const hits = await e.rank('rust async', [
+        { path: 'a.md', content: 'rust async runtime', mtimeMs: 1 },
+        { path: 'b.md', content: 'banana bread recipe', mtimeMs: 2 },
+      ]);
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits[0].filePath).toBe('a.md');
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      await e.rank('rust async', [{ path: 'a.md', content: 'rust async runtime', mtimeMs: 1 }]);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test('default engine is consistent across calls', () => {

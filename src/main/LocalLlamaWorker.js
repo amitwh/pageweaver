@@ -10,7 +10,9 @@
  *   - `{ type: 'init', config, appVersion, platform }`
  *   - `{ type: 'setConfig', config }`
  *   - `{ type: 'abort', id }`
- *   - `{ type: 'request', id, method, params }`
+ *   - `{ type: 'request', id, method, params }` where `method` is one of
+ *     `status`, `getConfig`, `saveConfig`, `checkAvailability`, `detectGpu`,
+ *     `loadModel`, `embed`, `generate` or `metrics`
  *
  * Worker -> host:
  *   - `{ type: 'response', id, ok, result?, error?, status, config }`
@@ -182,6 +184,19 @@ async function handleRequest(message) {
       case 'embed':
         result = await manager.embed(params && params.texts);
         break;
+      case 'metrics': {
+        const mem = process.memoryUsage();
+        result = {
+          pid: process.pid,
+          rss: mem.rss,
+          heapUsed: mem.heapUsed,
+          heapTotal: mem.heapTotal,
+          external: mem.external,
+          arrayBuffers: mem.arrayBuffers,
+          uptimeSeconds: Math.round(process.uptime()),
+        };
+        break;
+      }
       case 'generate': {
         const requestParams = params && typeof params === 'object' ? params : {};
         const controller = new AbortController();

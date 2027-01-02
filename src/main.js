@@ -35,6 +35,7 @@ const BatchJobManager = require('./main/BatchJobManager');
 const Diagnostics = require('./main/Diagnostics');
 const LocalLlama = require('./main/LocalLlama');
 const LocalLlamaHost = require('./main/LocalLlamaHost');
+const SemanticEngine = require('./main/SemanticEngine');
 const MetadataStripper = require('./main/MetadataStripper');
 const ImageOperations = require('./main/ImageOperations');
 const ImageImport = require('./main/ImageImport');
@@ -7047,6 +7048,18 @@ const localLlamaManager = LocalLlamaHost.createLocalLlamaHost({
   store,
   fsImpl: fs,
   appVersion: app.getVersion(),
+  onAutoUnload: () => broadcastAiAssistantSettingsChanged('local-llama'),
+});
+
+// Offline neural semantic search (SemanticEngine / DocQA) uses the built-in
+// Local GGUF embedding path; it falls back to local-hash hybrid when no
+// model is configured or the worker fails.
+SemanticEngine.setNeuralEmbedderProvider(async () => {
+  const modelPath = localLlamaManager.getConfig().modelPath || '';
+  return {
+    embed: (texts) => ragLocalGgufEmbedder(texts),
+    modelName: modelPath ? path.basename(modelPath) : 'local-gguf',
+  };
 });
 const diagnostics = Diagnostics.createDiagnostics({
   store,
@@ -7632,7 +7645,13 @@ ipcMain.handle('local-llama:status', async (event) => {
     await localLlamaManager.checkAvailability();
   }
   const status = localLlamaManager.getStatus();
-  return { ...status, config: localLlamaManager.getConfig() };
+  let metrics = null;
+  try {
+    metrics = await localLlamaManager.getMetrics();
+  } catch {
+    metrics = null;
+  }
+  return { ...status, config: localLlamaManager.getConfig(), metrics };
 });
 
 ipcMain.handle('local-llama:detect', async (event) => {
@@ -7655,6 +7674,7 @@ ipcMain.handle('local-llama:save-config', async (event, patch = {}) => {
       'gpuLayers',
       'maxTokens',
       'temperature',
+      'autoUnloadMinutes',
     ]) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) safePatch[key] = patch[key];
     }
@@ -7677,6 +7697,7 @@ ipcMain.handle('local-llama:load', async (event, patch = {}) => {
         'gpuLayers',
         'maxTokens',
         'temperature',
+        'autoUnloadMinutes',
       ]) {
         if (Object.prototype.hasOwnProperty.call(patch, key)) safePatch[key] = patch[key];
       }
@@ -7704,6 +7725,11 @@ ipcMain.handle('local-llama:unload', async (event) => {
   const status = await localLlamaManager.unloadModel();
   broadcastAiAssistantSettingsChanged('local-llama');
   return { success: true, status };
+});
+
+ipcMain.handle('local-llama:metrics', async (event) => {
+  if (!isMainWindowSender(event)) throw new Error('Unauthorized sender');
+  return localLlamaManager.getMetrics();
 });
 
 ipcMain.handle('local-llama:browse-model', async (event) => {

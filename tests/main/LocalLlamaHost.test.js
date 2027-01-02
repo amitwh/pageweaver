@@ -151,6 +151,7 @@ describe('LocalLlamaHost config and status', () => {
       gpuLayers: 'auto',
       maxTokens: 1024,
       temperature: 0.7,
+      autoUnloadMinutes: 15,
     });
     expect(host.isRunning()).toBe(false);
     expect(harness.spawnWorker).not.toHaveBeenCalled();
@@ -182,6 +183,7 @@ describe('LocalLlamaHost config and status', () => {
       gpuLayers: 'auto',
       maxTokens: 64,
       temperature: 2,
+      autoUnloadMinutes: 15,
     });
     expect(host.getStatus()).toMatchObject({
       modelPath: 'C:\\models\\x.gguf',
@@ -214,6 +216,7 @@ describe('LocalLlamaHost config and status', () => {
       gpuLayers: 'auto',
       maxTokens: 131072,
       temperature: 2,
+      autoUnloadMinutes: 15,
     });
     expect(store.set).toHaveBeenCalledWith('localLlama', saved);
     expect(host.getConfig()).toEqual(saved);
@@ -768,5 +771,238 @@ describe('LocalLlamaHost checkAvailability', () => {
     expect(result.available).toBe(false);
     expect(result.error).toHaveLength(300);
     expect(result.error.endsWith('...')).toBe(true);
+  });
+});
+
+describe('LocalLlamaHost metrics', () => {
+  test('returns a stopped snapshot without a worker and does not spawn one', async () => {
+    const { host, harness } = createHost();
+    await expect(host.getMetrics()).resolves.toEqual({
+      running: false,
+      pid: null,
+      rss: 0,
+      heapUsed: 0,
+      external: 0,
+      loaded: false,
+      modelName: '',
+    });
+    expect(harness.spawnWorker).not.toHaveBeenCalled();
+
+    host.saveConfig({ modelPath: MODEL_PATH });
+    await expect(host.getMetrics()).resolves.toEqual({
+      running: false,
+      pid: null,
+      rss: 0,
+      heapUsed: 0,
+      external: 0,
+      loaded: false,
+      modelName: MODEL_NAME,
+    });
+    expect(harness.spawnWorker).not.toHaveBeenCalled();
+  });
+
+  test('requests worker metrics and merges status fields', async () => {
+    const { host, harness } = createHost();
+    host.saveConfig({ modelPath: MODEL_PATH });
+    const loadPromise = host.loadModel();
+    const adapter = harness.adapters[0];
+    const loadedStatus = statusSnapshot({
+      loaded: true,
+      modelPath: MODEL_PATH,
+      modelName: MODEL_NAME,
+      gpuBackend: 'vulkan',
+    });
+    respondOk(adapter, adapter.lastRequest(), loadedStatus, {
+      status: loadedStatus,
+      config: host.getConfig(),
+    });
+    await loadPromise;
+
+    const metricsPromise = host.getMetrics();
+    const request = adapter.lastRequest();
+    expect(request).toMatchObject({ method: 'metrics', params: {} });
+    const workerMetrics = {
+      pid: 4321,
+      rss: 123456,
+      heapUsed: 1000,
+      heapTotal: 2000,
+      external: 50,
+      arrayBuffers: 10,
+      uptimeSeconds: 7,
+    };
+    respondOk(adapter, request, workerMetrics, {
+      status: loadedStatus,
+      config: host.getConfig(),
+    });
+    await expect(metricsPromise).resolves.toEqual({
+      ...workerMetrics,
+      running: true,
+      loaded: true,
+      modelName: MODEL_NAME,
+      gpuBackend: 'vulkan',
+    });
+  });
+
+  test('never throws and reports stopped when the worker rejects the metrics request', async () => {
+    const { host, harness } = createHost();
+    host.saveConfig({ modelPath: MODEL_PATH });
+    const loadPromise = host.loadModel();
+    const adapter = harness.adapters[0];
+    const loadedStatus = statusSnapshot({
+      loaded: true,
+      modelPath: MODEL_PATH,
+      modelName: MODEL_NAME,
+    });
+    respondOk(adapter, adapter.lastRequest(), loadedStatus, {
+      status: loadedStatus,
+      config: host.getConfig(),
+    });
+    await loadPromise;
+
+    const metricsPromise = host.getMetrics();
+    respondError(
+      adapter,
+      adapter.lastRequest(),
+      { message: 'worker died', code: 'local_worker_exited' },
+      { config: host.getConfig() }
+    );
+    await expect(metricsPromise).resolves.toEqual({
+      running: false,
+      pid: null,
+      rss: 0,
+      heapUsed: 0,
+      external: 0,
+      loaded: false,
+      modelName: MODEL_NAME,
+    });
+  });
+});
+
+describe('LocalLlamaHost idle auto-unload', () => {
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  });
+
+  async function loadOne(host, harness, statusOverrides = {}) {
+    const loadPromise = host.loadModel();
+    const adapter = harness.adapters[0];
+    const loadedStatus = statusSnapshot({
+      loaded: true,
+      modelPath: MODEL_PATH,
+      modelName: MODEL_NAME,
+      gpuBackend: 'cpu',
+      ...statusOverrides,
+    });
+    respondOk(adapter, adapter.lastRequest(), loadedStatus, {
+      status: loadedStatus,
+      config: host.getConfig(),
+    });
+    await loadPromise;
+    return adapter;
+  }
+
+  test('unloads the worker after the configured idle period and notifies onAutoUnload', async () => {
+    jest.useFakeTimers();
+    const onAutoUnload = jest.fn();
+    const { host, harness } = createHost({ options: { onAutoUnload } });
+    host.saveConfig({ modelPath: MODEL_PATH, autoUnloadMinutes: 1 });
+    const adapter = await loadOne(host, harness);
+    expect(host.isRunning()).toBe(true);
+    expect(host.getStatus().loaded).toBe(true);
+
+    await jest.advanceTimersByTimeAsync(60 * 1000);
+    await jest.advanceTimersByTimeAsync(2000);
+
+    expect(adapter.kill).toHaveBeenCalled();
+    expect(host.isRunning()).toBe(false);
+    const status = host.getStatus();
+    expect(status).toMatchObject({
+      loaded: false,
+      loading: false,
+      gpuBackend: null,
+      error: null,
+    });
+    expect(onAutoUnload).toHaveBeenCalledTimes(1);
+    expect(onAutoUnload).toHaveBeenCalledWith(status);
+  });
+
+  test('activity resets the idle timer', async () => {
+    jest.useFakeTimers();
+    const { host, harness } = createHost();
+    host.saveConfig({ modelPath: MODEL_PATH, autoUnloadMinutes: 1 });
+    const adapter = await loadOne(host, harness);
+
+    await jest.advanceTimersByTimeAsync(40 * 1000);
+    expect(adapter.kill).not.toHaveBeenCalled();
+
+    const embedPromise = host.embed(['alpha']);
+    respondOk(adapter, adapter.lastRequest(), [[0.1]], { config: host.getConfig() });
+    await embedPromise;
+
+    await jest.advanceTimersByTimeAsync(40 * 1000);
+    expect(adapter.kill).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(20 * 1000);
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(adapter.kill).toHaveBeenCalled();
+    expect(host.isRunning()).toBe(false);
+  });
+
+  test('metrics requests do not count as activity or reset the timer', async () => {
+    jest.useFakeTimers();
+    const { host, harness } = createHost();
+    host.saveConfig({ modelPath: MODEL_PATH, autoUnloadMinutes: 1 });
+    const adapter = await loadOne(host, harness);
+
+    await jest.advanceTimersByTimeAsync(50 * 1000);
+    expect(adapter.kill).not.toHaveBeenCalled();
+
+    const metricsPromise = host.getMetrics();
+    expect(adapter.lastRequest()).toMatchObject({ method: 'metrics', params: {} });
+    respondOk(
+      adapter,
+      adapter.lastRequest(),
+      { pid: 123, rss: 100, heapUsed: 10, heapTotal: 20, external: 1, arrayBuffers: 1, uptimeSeconds: 1 },
+      { config: host.getConfig() }
+    );
+    await metricsPromise;
+    expect(adapter.kill).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(10 * 1000);
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(adapter.kill).toHaveBeenCalled();
+    expect(host.isRunning()).toBe(false);
+  });
+
+  test('autoUnloadMinutes 0 disables auto-unload', async () => {
+    jest.useFakeTimers();
+    const onAutoUnload = jest.fn();
+    const { host, harness } = createHost({ options: { onAutoUnload } });
+    host.saveConfig({ modelPath: MODEL_PATH, autoUnloadMinutes: 0 });
+    const adapter = await loadOne(host, harness);
+
+    await jest.advanceTimersByTimeAsync(2 * 60 * 60 * 1000);
+    expect(adapter.kill).not.toHaveBeenCalled();
+    expect(host.isRunning()).toBe(true);
+    expect(host.getStatus().loaded).toBe(true);
+    expect(onAutoUnload).not.toHaveBeenCalled();
+  });
+
+  test('saveConfig reschedules the timer and 0 clears it', async () => {
+    jest.useFakeTimers();
+    const { host, harness } = createHost();
+    host.saveConfig({ modelPath: MODEL_PATH, autoUnloadMinutes: 1 });
+    const adapter = await loadOne(host, harness);
+
+    await jest.advanceTimersByTimeAsync(30 * 1000);
+    host.saveConfig({ autoUnloadMinutes: 2 });
+    await jest.advanceTimersByTimeAsync(90 * 1000);
+    expect(adapter.kill).not.toHaveBeenCalled();
+
+    host.saveConfig({ autoUnloadMinutes: 0 });
+    await jest.advanceTimersByTimeAsync(5 * 60 * 1000);
+    expect(adapter.kill).not.toHaveBeenCalled();
+    expect(host.isRunning()).toBe(true);
   });
 });

@@ -671,11 +671,19 @@ class AiAssistantPlugin extends PluginAPI {
       const loaded = Boolean(localStatusCache && localStatusCache.loaded);
       const gpu =
         localStatusCache && localStatusCache.gpuBackend ? ` (${localStatusCache.gpuBackend})` : '';
+      const metrics =
+        localStatusCache && typeof localStatusCache.metrics === 'object'
+          ? localStatusCache.metrics
+          : null;
+      const workerMem =
+        loaded && metrics && metrics.running === true && Number(metrics.rss) > 0
+          ? ` · worker ${Math.round(Number(metrics.rss) / 1048576)} MB`
+          : '';
       usageSummaryEl.textContent =
         `Usage estimate: latest chat ${messages.length} message${messages.length === 1 ? '' : 's'}` +
         `${summaryChars ? ' + compacted summary' : ''} · ~${estTokens} tokens (chars ÷ 4 estimate). ` +
         `Context budget ${budget} chars (~${Math.ceil(budget / 4)} tokens) in up to ${blocks} blocks; ` +
-        `top ${topK} passages retrieved per ask. Local GGUF: ${loaded ? `loaded${gpu}` : 'not loaded'} · ` +
+        `top ${topK} passages retrieved per ask. Local GGUF: ${loaded ? `loaded${gpu}${workerMem}` : 'not loaded'} · ` +
         `window ${ctxSize} tokens · output limit ${maxTokens} tokens.`;
     };
 
@@ -1083,9 +1091,14 @@ class AiAssistantPlugin extends PluginAPI {
           if (result && result.status && typeof result.status === 'object') {
             localStatusCache = result.status;
           } else if (localStatusCache) {
-            localStatusCache = { ...localStatusCache, loaded: false, gpuBackend: null };
+            localStatusCache = {
+              ...localStatusCache,
+              loaded: false,
+              gpuBackend: null,
+              metrics: null,
+            };
           } else {
-            localStatusCache = { loaded: false, gpuBackend: null };
+            localStatusCache = { loaded: false, gpuBackend: null, metrics: null };
           }
           updateUsageSummary();
           setStatus('Local model unloaded.');

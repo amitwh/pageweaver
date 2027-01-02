@@ -243,6 +243,7 @@ const ALLOWED_SEND_CHANNELS = [
   'local-llama:save-config',
   'local-llama:load',
   'local-llama:unload',
+  'local-llama:metrics',
   'local-llama:browse-model',
   'local-llama:scan-servers',
   'office:pick-file',

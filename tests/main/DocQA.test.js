@@ -4,6 +4,7 @@
  * DocQA tests — pure module, no IO. Verifies the question→chunks pipeline.
  */
 const DocQA = require('../../src/main/DocQA');
+const SemanticEngine = require('../../src/main/SemanticEngine');
 
 describe('DocQA.cleanQuestion', () => {
   test('strips question words but keeps substantive terms', () => {
@@ -175,5 +176,44 @@ describe('DocQA.ask with a custom engine', () => {
     expect(r.chunks[0].offset).toBe(42);
     expect(r.chunks[0].snippet).toBe('rust snippet');
     expect(r.chunks[0].mtimeMs).toBe(99);
+  });
+});
+
+describe('DocQA.ask with string engine names', () => {
+  const files = [
+    {
+      path: '/notes/rust.md',
+      content: 'Rust is a systems language.\n\nAsync in Rust uses tokio for runtime.',
+    },
+    {
+      path: '/notes/pandoc.md',
+      content: 'Pandoc is a document converter.\n\nConfiguration uses YAML metadata blocks.',
+    },
+  ];
+
+  afterEach(() => {
+    SemanticEngine.setNeuralEmbedderProvider(null);
+  });
+
+  test("engine: 'local' resolves the local hashing engine", async () => {
+    const r = await DocQA.ask({ question: 'rust async', files, engine: 'local', topK: 3 });
+    expect(r.chunks.length).toBeGreaterThan(0);
+    expect(r.chunks[0].filePath).toBe('/notes/rust.md');
+    expect(r.chunks[0]).toHaveProperty('offset');
+    expect(r.chunks[0]).toHaveProperty('snippet');
+    expect(r.chunks[0]).toHaveProperty('score');
+    expect(r.chunks[0].score).toBeGreaterThan(0);
+  });
+
+  test("engine: 'neural' uses a registered embedder provider", async () => {
+    SemanticEngine.setNeuralEmbedderProvider(async () => ({
+      modelName: 'fake-model',
+      embed: async (texts) =>
+        texts.map((text) => (text.toLowerCase().includes('rust') ? [1, 0] : [0, 1])),
+    }));
+    const r = await DocQA.ask({ question: 'rust', files, engine: 'neural', topK: 2 });
+    expect(r.chunks.length).toBeGreaterThan(0);
+    expect(r.chunks[0].filePath).toBe('/notes/rust.md');
+    expect(r.chunks[0].score).toBeGreaterThan(0);
   });
 });

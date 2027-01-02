@@ -553,6 +553,36 @@ describe('AI Assistant plugin — settings modal and chat status', () => {
     expect(usageSummary()).not.toContain('loaded (vulkan)');
   });
 
+  test('Usage summary includes worker memory while the local worker runs', async () => {
+    const harness = mountPlugin({ provider: 'local-gguf', model: '/models/qwen.gguf' });
+    harness.setLocalStatusResult({
+      loaded: true,
+      gpuBackend: 'cuda',
+      metrics: { running: true, rss: 512 * 1024 * 1024 },
+      config: { contextSize: 4096, maxTokens: 1024 },
+    });
+    harness.setUnloadModelResult({
+      success: true,
+      status: { loaded: false, gpuBackend: null },
+    });
+    await flush();
+    const container = renderChat(harness.getPanel());
+    const overlay = await openSettings(container);
+    await flush();
+    await flush();
+
+    const usageSummary = () => overlay.querySelector('[data-role="usage-summary"]').textContent;
+    expect(usageSummary()).toContain('loaded (cuda)');
+    expect(usageSummary()).toContain('worker 512 MB');
+
+    overlay.querySelector('[data-role="unload-model"]').click();
+    await flush();
+    await flush();
+
+    expect(usageSummary()).toContain('Local GGUF: not loaded');
+    expect(usageSummary()).not.toContain('worker 512 MB');
+  });
+
   test('context and usage settings load, display estimates and persist with local config', async () => {
     const harness = mountPlugin({
       provider: 'local-gguf',

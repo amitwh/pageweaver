@@ -4,33 +4,53 @@
  * Default engine: term-frequency (TF-idF style) using the WorkspaceSearch
  * ranking. Always present, no install, runs in milliseconds.
  *
- * Optional engine: dense vector embeddings via @xenova/transformers
- * (all-MiniLM-L6-v2 — small, ~25 MiB on disk, good general English quality).
- * Lazy-loaded; if the dep is missing or the model can't be reached, the
- * default engine is used and a one-line warning is emitted.
+ * Neural tier (fully offline): the `neural` engine wraps an injected async
+ * embedder (in the app, the built-in Local GGUF embedding worker) and ranks
+ * queries and chunks by cosine similarity. No `@xenova/transformers`
+ * dependency, no model download, no network. When no embedder is available
+ * (or an embedding call fails), it falls back to the `hybrid` engine.
  *
  * Local fallback tier: the `local-hash` engine (LocalEmbeddings) provides
  * dependency-free deterministic feature-hashed embeddings, and `hybrid`
  * blends WorkspaceSearch lexical scores with those local embeddings.
  *
  * The DocQA.ask() function takes an `engine` arg (optional). When omitted,
- * the default is used. When a neural engine is provided, DocQA will call
- * engine.encode(text) on both the question and each chunk, then rank by
- * cosine similarity. The interface is intentionally minimal so swapping
- * engines is a one-line change in callers.
- *
- * Activation (manual):
- *   1. `npm install @xenova/transformers` (heavy; ~50 MiB with deps)
- *   2. require('@xenova/transformers') will then succeed and the neural
- *      engine will be available
- *
- * Until step 1 is run, all engines are TF-idF — fully functional.
+ * the default is used. A neural or local embedding engine ranks chunks by
+ * cosine similarity; the `transformers` engine name is kept as a deprecated
+ * alias for the offline neural engine. The interface is intentionally
+ * minimal so swapping engines is a one-line change in callers.
  *
  * @module SemanticEngine
  */
 
 const { search } = require('./WorkspaceSearch');
-const { createLocalEmbeddingEngine, createHybridEmbeddingEngine } = require('./LocalEmbeddings');
+const {
+  createLocalEmbeddingEngine,
+  createNeuralEmbeddingEngine,
+  createHybridEmbeddingEngine,
+} = require('./LocalEmbeddings');
+
+let neuralEmbedderProvider = null;
+
+/**
+ * Register (or clear, passing null) the async provider that resolves the
+ * local neural embedder. The provider may return either an embed function
+ * or `{ embed, modelName }`.
+ *
+ * @param {Function|null} provider
+ */
+function setNeuralEmbedderProvider(provider) {
+  neuralEmbedderProvider = typeof provider === 'function' ? provider : null;
+}
+
+/**
+ * Return the currently registered neural embedder provider, if any.
+ *
+ * @returns {Function|null}
+ */
+function getNeuralEmbedderProvider() {
+  return neuralEmbedderProvider;
+}
 
 /**
  * Default engine: delegates to WorkspaceSearch's term-frequency ranking.
@@ -58,95 +78,79 @@ function defaultEngine() {
 }
 
 /**
- * Neural engine (when @xenova/transformers is installed).
+ * Offline neural engine backed by an injected local embedder (for example
+ * the built-in Local GGUF worker).
  *
- * Uses all-MiniLM-L6-v2 (384-dim, ~25 MiB on first use). Lazy-loads on first
- * call so the cold-start of the app isn't slowed down. Embeddings are
- * cached per-question text in a Map<string, Float32Array> to avoid
- * recomputation within a session.
+ * The embedder is resolved from, in order: `opts.embed`, `opts.embedder`,
+ * or the registered `neuralEmbedderProvider` (which may resolve to an embed
+ * function or `{ embed, modelName }`). When none is available the engine
+ * degrades to the `hybrid` local-hash + lexical engine. If an embedding call
+ * fails at runtime, ranking falls back to `hybrid` and warns once.
  *
- * Falls back to defaultEngine() if the dep is missing or the model fails
- * to load — logged once.
- *
+ * @param {object} [opts]
+ * @param {Function} [opts.embed] async `(texts) => vectors`
+ * @param {Function} [opts.embedder] alias for opts.embed
+ * @param {string} [opts.modelName='local-gguf']
+ * @param {string} [opts.model] legacy model-name override
+ * @param {number} [opts.maxChunkChars=2000]
  * @returns {Promise<object>} engine with rank(question, chunks)
  */
 async function neuralEngine(opts = {}) {
-  const modelName = typeof opts.model === 'string' ? opts.model : 'Xenova/all-MiniLM-L6-v2';
+  let embed = null;
+  let resolvedModelName = null;
 
-  let transformers;
-  try {
-    transformers = require('@xenova/transformers');
-  } catch {
-    console.warn('[SemanticEngine] @xenova/transformers not installed — using tf-idf instead');
-    return defaultEngine();
+  if (typeof opts.embed === 'function') {
+    embed = opts.embed;
+  } else if (typeof opts.embedder === 'function') {
+    embed = opts.embedder;
+  } else if (typeof neuralEmbedderProvider === 'function') {
+    let resolved = null;
+    try {
+      resolved = await neuralEmbedderProvider();
+    } catch {
+      resolved = null;
+    }
+    if (typeof resolved === 'function') {
+      embed = resolved;
+    } else if (resolved && typeof resolved === 'object' && typeof resolved.embed === 'function') {
+      embed = resolved.embed;
+      if (typeof resolved.modelName === 'string' && resolved.modelName.trim()) {
+        resolvedModelName = resolved.modelName.trim();
+      }
+    }
   }
 
-  // Disable remote model downloads in CI / offline environments
-  const env = typeof transformers.env !== 'undefined' ? transformers.env : null;
-  if (env && opts.allowRemote === false) {
-    env.allowRemoteModels = false;
-    env.allowLocalModels = true;
-  }
+  if (!embed) return hybridEngine(opts);
 
-  let pipeline;
-  try {
-    pipeline = await transformers.pipeline('feature-extraction', modelName, {
-      // quantized for size; the default fp32 model is 90 MiB
-      quantized: opts.quantized !== false,
-    });
-  } catch (err) {
-    console.warn(
-      `[SemanticEngine] Failed to load ${modelName} (${err && err.message}); using tf-idf`
-    );
-    return defaultEngine();
-  }
-
-  const cache = new Map();
-
-  async function encode(text) {
-    if (cache.has(text)) return cache.get(text);
-    const out = await pipeline(text, { pooling: 'mean', normalize: true });
-    const vec = out.data instanceof Float32Array ? out.data : Float32Array.from(out.data);
-    cache.set(text, vec);
-    return vec;
-  }
-
-  function cosine(a, b) {
-    // Both are normalized so this is a dot product, but we compute the full
-    // formula defensively in case the model doesn't normalize.
-    let dot = 0;
-    const n = Math.min(a.length, b.length);
-    for (let i = 0; i < n; i++) dot += a[i] * b[i];
-    return dot;
-  }
+  const modelName =
+    resolvedModelName ||
+    (typeof opts.modelName === 'string' && opts.modelName.trim()) ||
+    (typeof opts.model === 'string' && opts.model.trim()) ||
+    'local-gguf';
+  const neural = createNeuralEmbeddingEngine({
+    embed,
+    modelName,
+    maxChunkChars: opts.maxChunkChars,
+  });
+  const fallback = hybridEngine(opts);
+  let warned = false;
 
   return {
-    name: `transformers:${modelName}`,
-    isNeural: true,
+    ...neural,
+    isNeural: opts.isNeural !== false,
     async rank(question, chunks) {
-      const qVec = await encode(question);
-      const scored = [];
-      for (const chunk of chunks) {
-        let cVec;
-        try {
-          cVec = await encode(chunk.content.slice(0, 2000));
-          // Truncate to keep encoding fast — MiniLM has a 256-token window
-          // and longer texts just dilute the signal.
-        } catch {
-          // Encoding failed for this chunk — skip it
-          continue;
+      try {
+        return await neural.rank(question, chunks);
+      } catch (err) {
+        if (!warned) {
+          warned = true;
+          console.warn(
+            '[SemanticEngine] Local neural embedding failed — using hybrid fallback:',
+            err && err.message ? err.message : err
+          );
         }
-        const score = cosine(qVec, cVec);
-        scored.push({
-          filePath: chunk.path,
-          snippet: (chunk.content || '').slice(0, 200).replace(/\s+/g, ' ').trim() + '…',
-          score,
-          mtimeMs: chunk.mtimeMs,
-          offset: chunk.offset || 0,
-        });
+        return fallback.rank(question, chunks);
       }
-      scored.sort((a, b) => b.score - a.score);
-      return scored;
     },
   };
 }
@@ -193,7 +197,10 @@ function parseLocalHashDimensions(name) {
  *   - 'local' | 'local-hash' |
  *     'hashing' | 'local-hash:<d>' → local hashing embeddings (`<d>` overrides dimensions)
  *   - 'hybrid'                     → lexical + local embeddings
- *   - 'transformers' | 'transformers:<model>' → neural engine (falls back to tf-idf)
+ *   - 'neural' | 'local-gguf' |
+ *     'gguf'                       → offline neural engine, hybrid fallback
+ *   - 'transformers' | 'transformers:<model>' → deprecated alias for the
+ *     offline neural engine (falls back to hybrid when no embedder is set)
  *
  * Unknown names fall back to defaultEngine().
  *
@@ -202,7 +209,8 @@ function parseLocalHashDimensions(name) {
  * @returns {Promise<object>} engine
  */
 async function getEngine(name = 'tf-idf', opts = {}) {
-  const key = typeof name === 'string' ? name.trim().toLowerCase() : '';
+  const raw = typeof name === 'string' ? name.trim() : '';
+  const key = raw.toLowerCase();
   if (key === 'tf-idf') return defaultEngine();
   if (key === 'local' || key === 'local-hash' || key === 'hashing') {
     return localEngine(opts);
@@ -213,8 +221,17 @@ async function getEngine(name = 'tf-idf', opts = {}) {
     return localEngine(opts);
   }
   if (key === 'hybrid') return hybridEngine(opts);
-  if (key === 'transformers' || key.startsWith('transformers:')) {
+  if (key === 'neural' || key === 'local-gguf' || key === 'gguf') {
     return neuralEngine(opts);
+  }
+  if (key === 'transformers' || key.startsWith('transformers:')) {
+    const suffix = raw.startsWith('transformers:')
+      ? raw.slice('transformers:'.length).trim()
+      : '';
+    return neuralEngine({
+      ...opts,
+      modelName: opts.modelName || (suffix ? suffix : undefined),
+    });
   }
   return defaultEngine();
 }
@@ -225,4 +242,6 @@ module.exports = {
   localEngine,
   hybridEngine,
   getEngine,
+  setNeuralEmbedderProvider,
+  getNeuralEmbedderProvider,
 };
